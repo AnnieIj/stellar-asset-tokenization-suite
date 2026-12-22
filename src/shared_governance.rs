@@ -601,7 +601,7 @@ pub fn approve(env: Env, approver: Address, proposal_id: u64) {
         .get(proposal_id)
         .unwrap_or_else(|| panic_with_error!(&env, GovernanceError::ProposalNotFound));
 
-    if proposal.executed {
+    if proposal.executed || proposal_is_consumed(&env, proposal_id) {
         panic_with_error!(&env, GovernanceError::AlreadyExecuted);
     }
 
@@ -636,7 +636,7 @@ pub fn veto_proposal(env: Env, council_member: Address, proposal_id: u64) -> u32
         .get(proposal_id)
         .unwrap_or_else(|| panic_with_error!(&env, GovernanceError::ProposalNotFound));
 
-    if proposal.executed {
+    if proposal.executed || proposal_is_consumed(&env, proposal_id) {
         panic_with_error!(&env, GovernanceError::AlreadyExecuted);
     }
     if proposal.vetoed {
@@ -715,7 +715,7 @@ pub fn can_execute(
     }
     let proposal = proposal.unwrap();
 
-    if proposal.executed {
+    if proposal.executed || proposal_is_consumed(env, proposal_id) {
         return false;
     }
     // Issue #188: vetoed proposals can never execute.
@@ -763,12 +763,31 @@ pub fn can_execute(
     }
 }
 
-/// Mark a proposal as executed (`proposal.executed = true`).
+/// Issue #375: whether a proposal has already been consumed by execution.
 ///
-/// Enforces owner authorization and rejects already-executed
-/// (`AlreadyExecuted`) or vetoed (`ProposalVetoed`) proposals. Callers must
-/// verify [`can_execute`] before invoking this function, as it does not
-/// re-check approval thresholds, quorum, timelock expiry, or cancellation.
+/// The marker is written together with `Proposal::executed` so a proposal can
+/// never be executed twice, even if a caller reaches `execute_mark` directly.
+pub fn proposal_is_consumed(env: &Env, proposal_id: u64) -> bool {
+    let key = Symbol::new(env, "gov_consumed");
+    let consumed: soroban_sdk::Map<u64, bool> = env
+        .storage()
+        .instance()
+        .get(&key)
+        .unwrap_or(soroban_sdk::Map::new(env));
+    consumed.get(proposal_id).unwrap_or(false)
+}
+
+fn mark_proposal_consumed(env: &Env, proposal_id: u64) {
+    let key = Symbol::new(env, "gov_consumed");
+    let mut consumed: soroban_sdk::Map<u64, bool> = env
+        .storage()
+        .instance()
+        .get(&key)
+        .unwrap_or(soroban_sdk::Map::new(env));
+    consumed.set(proposal_id, true);
+    env.storage().instance().set(&key, &consumed);
+}
+
 pub fn execute_mark(env: Env, executor: Address, proposal_id: u64) {
     executor.require_auth();
     if !is_owner(&env, &executor) {
@@ -786,7 +805,8 @@ pub fn execute_mark(env: Env, executor: Address, proposal_id: u64) {
         .get(proposal_id)
         .unwrap_or_else(|| panic_with_error!(&env, GovernanceError::ProposalNotFound));
 
-    if proposal.executed {
+    // Issue #375: a consumed proposal can never execute again.
+    if proposal.executed || proposal_is_consumed(&env, proposal_id) {
         panic_with_error!(&env, GovernanceError::AlreadyExecuted);
     }
 
@@ -795,9 +815,16 @@ pub fn execute_mark(env: Env, executor: Address, proposal_id: u64) {
         panic_with_error!(&env, GovernanceError::ProposalVetoed);
     }
 
+    // Issue #370: a cancelled proposal must not be executable through the
+    // direct execution path either.
+    if proposal_is_cancelled(&env, proposal_id) {
+        panic_with_error!(&env, GovernanceError::ProposalCancelled);
+    }
+
     proposal.executed = true;
     proposals.set(proposal_id, proposal);
     env.storage().instance().set(&proposals_key, &proposals);
+    mark_proposal_consumed(&env, proposal_id);
 }
 
 /// Read-only dry-run that estimates the impact of executing a proposal.
@@ -814,7 +841,7 @@ pub fn simulate_proposal(env: &Env, proposal_id: u64) -> ProposalSimulationResul
         .get(proposal_id)
         .unwrap_or_else(|| panic_with_error!(env, GovernanceError::ProposalNotFound));
 
-    if proposal.executed {
+    if proposal.executed || proposal_is_consumed(env, proposal_id) {
         panic_with_error!(env, GovernanceError::AlreadyExecuted);
     }
 
@@ -1106,7 +1133,7 @@ pub fn cancel_proposal(env: Env, caller: Address, proposal_id: u64) {
     }
 
     let proposal = read_proposal(&env, proposal_id);
-    if proposal.executed {
+    if proposal.executed || proposal_is_consumed(&env, proposal_id) {
         panic_with_error!(&env, GovernanceError::AlreadyExecuted);
     }
     if proposal.vetoed {

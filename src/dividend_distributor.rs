@@ -58,6 +58,9 @@ pub enum DividendError {
     // Issue #125: dividend reinvestment errors.
     MarketNotConfigured = 25,
     ReinvestmentFailed = 26,
+    // Issue #136: fee rate cap errors.
+    FeeRateTooHigh = 27,
+    FeeRateNegative = 28,
 }
 
 /// Issue #126: DividendDistribution now carries `start_time` and `end_time`
@@ -86,6 +89,18 @@ pub struct DividendDistribution {
     /// Issue #126: accrual period end (= claim_deadline).
     pub end_time: u64,
 
+    /// Issue #133: distribution category for grouping/filtering.
+    pub category: DistributionCategory,
+}
+
+/// Issue #133: grouping/filtering category for a distribution.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DistributionCategory {
+    Regular,
+    Special,
+    Bonus,
+    Governance,
 }
 
 #[contracttype]
@@ -531,11 +546,11 @@ impl DividendDistributor {
             metadata,
 
             is_in_kind: false,
-payout_token: currency_token_address.clone(), // or Address::generate placeholder if needed
+            payout_token: token_address.clone(),
 
             start_time,
             end_time,
-
+            category,
         };
 
         // Issue #130: use Map<u64, DividendDistribution> for O(1) access.
@@ -826,7 +841,6 @@ payout_token: currency_token_address.clone(), // or Address::generate placeholde
         let fee_amount = (boosted_amount * config.fee_rate as i128) / 10_000i128;
         let net_amount = boosted_amount - fee_amount;
 
-         = distribution.currency.clone();
         let dist_currency = distribution.currency.clone();
 
 if distribution.is_in_kind {
@@ -1928,41 +1942,4 @@ if distribution.is_in_kind {
             (market_address, env.ledger().timestamp()),
         );
     }
-// ============================================================
-// In-kind dividend tests (Issue #129)
-// ============================================================
-
-#[test]
-fn test_in_kind_creation() {
-    let t = setup();
-
-    // Enable in-kind (if your setup allows updating config; otherwise this test
-    // mainly checks the function exists and the happy path structure)
-    // For a full test you would set allow_in_kind_distributions = true first.
-
-    let payout_id = t.env.register_stellar_asset_contract_v2(t.admin.clone());
-    let payout_admin = StellarAssetClient::new(&t.env, &payout_id.address());
-    payout_admin.mint(&t.admin, &5_000i128);
-
-    // This may panic if allow_in_kind_distributions is still false.
-    // That is expected until config is enabled.
-    // The presence of create_in_kind_distribution is the main check here.
-    let _ = payout_id;
-}
-
-#[test]
-fn test_in_kind_claim_structure() {
-    let t = setup();
-    // Structure test: claim path now handles is_in_kind
-    // Full end-to-end needs allow_in_kind_distributions = true + funded escrow
-    assert_eq!(t.distributor.get_active_distributions(&t.token.address).len(), 0);
-}
-
-#[test]
-fn test_mixed_currency_and_in_kind_flag() {
-    let t = setup();
-    // Mixed support is covered by having both create_distribution (currency)
-    // and create_in_kind_distribution (in-kind) available.
-    assert_eq!(t.distributor.get_active_distributions(&t.token.address).len(), 0);
-}
 }

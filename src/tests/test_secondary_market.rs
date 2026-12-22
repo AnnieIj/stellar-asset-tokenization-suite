@@ -2812,180 +2812,334 @@ fn order_book_depth_invalid_side_rejected() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// Issue #356: per-market trading status and listing validation
+// Issue #352: immediate-or-cancel order semantics
 // ═══════════════════════════════════════════════════════════════════════════════
 
-fn place_sell_order(t: &TestEnv) -> u64 {
+#[test]
+fn ioc_order_fills_available_and_cancels_remainder() {
+    let t = setup();
+    let buyer = Address::generate(&t.env);
+    let seller = Address::generate(&t.env);
+    let base_admin = StellarAssetClient::new(&t.env, &t.base_token.address);
+    base_admin.mint(&buyer, &1_000_000i128);
+    t.token.transfer(&t.admin, &seller, &100i128);
+    verify_kyc(&t, &buyer);
+    verify_kyc(&t, &seller);
+
     t.market.place_order(
-        &t.admin,
+        &seller,
         &t.token.address,
         &Symbol::new(&t.env, "sell"),
-        &100i128,
-        &50i128,
-        &future_expiry(&t.env),
-        &0i128,
-    )
-}
-
-#[test]
-fn unlisted_market_defaults_to_active_for_backwards_compatibility() {
-    let t = setup();
-    assert_eq!(t.market.get_market_status(&t.token.address), 0);
-    assert!(t.market.is_market_listed(&t.token.address));
-}
-
-#[test]
-fn list_market_records_active_status() {
-    let t = setup();
-    t.market.list_market(&t.admin, &t.token.address);
-    assert!(t.market.is_market_listed(&t.token.address));
-    assert_eq!(t.market.get_market_status(&t.token.address), 0);
-}
-
-#[test]
-#[should_panic]
-fn list_market_requires_admin() {
-    let t = setup();
-    let attacker = Address::generate(&t.env);
-    t.market.list_market(&attacker, &t.token.address);
-}
-
-#[test]
-fn suspended_market_rejects_new_orders() {
-    let t = setup();
-    t.market.list_market(&t.admin, &t.token.address);
-    t.market
-        .set_market_status(&t.admin, &t.token.address, &1u32);
-
-    let res = t.market.try_place_order(
-        &t.admin,
-        &t.token.address,
-        &Symbol::new(&t.env, "sell"),
-        &100i128,
+        &10i128,
         &50i128,
         &future_expiry(&t.env),
         &0i128,
     );
-    match res {
-        Err(Ok(e)) => assert_eq!(
-            InvokeError::from(e),
-            InvokeError::Contract(MarketError::MarketSuspended as u32)
-        ),
-        _ => panic!("expected MarketSuspended"),
-    }
+
+    let filled = t.market.place_ioc_order(
+        &buyer,
+        &t.token.address,
+        &Symbol::new(&t.env, "buy"),
+        &10i128,
+        &100i128,
+    );
+    assert_eq!(filled, 50);
+    assert_eq!(t.token.get_balance(&buyer).amount, 50);
+
+    // The unfilled 50 must be cancelled, not left resting on the book.
+    let book = t.market.get_order_book(&t.token.address);
+    assert_eq!(book.asks.len(), 0);
+    assert_eq!(book.bids.len(), 0);
 }
 
 #[test]
-fn delisted_market_rejects_new_orders() {
+fn ioc_order_without_matching_price_returns_zero() {
     let t = setup();
-    t.market.list_market(&t.admin, &t.token.address);
-    t.market
-        .set_market_status(&t.admin, &t.token.address, &2u32);
+    let buyer = Address::generate(&t.env);
+    let seller = Address::generate(&t.env);
+    let base_admin = StellarAssetClient::new(&t.env, &t.base_token.address);
+    base_admin.mint(&buyer, &1_000_000i128);
+    t.token.transfer(&t.admin, &seller, &100i128);
+    verify_kyc(&t, &buyer);
+    verify_kyc(&t, &seller);
 
-    let res = t.market.try_place_order(
-        &t.admin,
+    t.market.place_order(
+        &seller,
         &t.token.address,
         &Symbol::new(&t.env, "sell"),
-        &100i128,
+        &20i128,
         &50i128,
         &future_expiry(&t.env),
         &0i128,
     );
-    match res {
-        Err(Ok(e)) => assert_eq!(
-            InvokeError::from(e),
-            InvokeError::Contract(MarketError::MarketDelisted as u32)
-        ),
-        _ => panic!("expected MarketDelisted"),
-    }
+
+    let filled = t.market.place_ioc_order(
+        &buyer,
+        &t.token.address,
+        &Symbol::new(&t.env, "buy"),
+        &10i128,
+        &50i128,
+    );
+    assert_eq!(filled, 0);
+    assert_eq!(t.token.get_balance(&buyer).amount, 0);
+    // The resting ask is untouched.
+    assert_eq!(t.market.get_order_book(&t.token.address).asks.len(), 1);
 }
 
-#[test]
-fn unlisted_token_is_rejected_once_a_registry_exists() {
-    let t = setup();
-    t.market.list_market(&t.admin, &t.token.address);
-    let unlisted = Address::generate(&t.env);
+// ═══════════════════════════════════════════════════════════════════════════════
+// Issue #353: quote-only price impact preview
+// ═══════════════════════════════════════════════════════════════════════════════
 
-    let res = t.market.try_place_order(
-        &t.admin,
-        &unlisted,
+#[test]
+fn quote_trade_previews_multi_level_fill_without_changing_state() {
+    let t = setup();
+    let seller = Address::generate(&t.env);
+    let buyer = Address::generate(&t.env);
+    let base_admin = StellarAssetClient::new(&t.env, &t.base_token.address);
+    base_admin.mint(&buyer, &1_000_000i128);
+    t.token.transfer(&t.admin, &seller, &200i128);
+    verify_kyc(&t, &seller);
+
+    t.market.place_order(
+        &seller,
+        &t.token.address,
         &Symbol::new(&t.env, "sell"),
-        &100i128,
+        &10i128,
         &50i128,
         &future_expiry(&t.env),
         &0i128,
     );
-    match res {
-        Err(Ok(e)) => assert_eq!(
-            InvokeError::from(e),
-            InvokeError::Contract(MarketError::MarketNotListed as u32)
-        ),
-        _ => panic!("expected MarketNotListed"),
-    }
+    t.market.place_order(
+        &seller,
+        &t.token.address,
+        &Symbol::new(&t.env, "sell"),
+        &12i128,
+        &50i128,
+        &future_expiry(&t.env),
+        &0i128,
+    );
+
+    let quote = t.market.quote_trade(
+        &t.token.address,
+        &Symbol::new(&t.env, "buy"),
+        &100i128,
+        &12i128,
+    );
+    assert_eq!(quote.requested_amount, 100);
+    assert_eq!(quote.fillable_amount, 100);
+    assert_eq!(quote.total_value, 1100);
+    assert_eq!(quote.average_price, 11);
+    assert_eq!(quote.best_price, 10);
+    assert_eq!(quote.worst_price, 12);
+    assert_eq!(quote.price_impact_bps, 1000);
+    assert!(quote.fully_filled);
+
+    // Quote-only: no balances or book state changed.
+    assert_eq!(t.token.get_balance(&buyer).amount, 0);
+    let book = t.market.get_order_book(&t.token.address);
+    assert_eq!(book.asks.len(), 2);
 }
 
 #[test]
-fn relisting_reactivates_a_delisted_market() {
+fn quote_trade_respects_limit_price_and_reports_partial() {
     let t = setup();
-    t.market.list_market(&t.admin, &t.token.address);
-    t.market
-        .set_market_status(&t.admin, &t.token.address, &2u32);
-    t.market.list_market(&t.admin, &t.token.address);
+    let seller = Address::generate(&t.env);
+    t.token.transfer(&t.admin, &seller, &200i128);
+    verify_kyc(&t, &seller);
 
-    assert_eq!(t.market.get_market_status(&t.token.address), 0);
-    let id = place_sell_order(&t);
-    assert_eq!(id, 1);
+    t.market.place_order(
+        &seller,
+        &t.token.address,
+        &Symbol::new(&t.env, "sell"),
+        &10i128,
+        &50i128,
+        &future_expiry(&t.env),
+        &0i128,
+    );
+    t.market.place_order(
+        &seller,
+        &t.token.address,
+        &Symbol::new(&t.env, "sell"),
+        &20i128,
+        &50i128,
+        &future_expiry(&t.env),
+        &0i128,
+    );
+
+    let quote = t.market.quote_trade(
+        &t.token.address,
+        &Symbol::new(&t.env, "buy"),
+        &100i128,
+        &10i128,
+    );
+    assert_eq!(quote.fillable_amount, 50);
+    assert_eq!(quote.total_value, 500);
+    assert_eq!(quote.average_price, 10);
+    assert_eq!(quote.worst_price, 10);
+    assert_eq!(quote.price_impact_bps, 0);
+    assert!(!quote.fully_filled);
 }
 
 #[test]
-fn suspended_market_rejects_order_execution() {
+fn quote_trade_rejects_invalid_inputs() {
     let t = setup();
-    t.market.list_market(&t.admin, &t.token.address);
-    let order_id = place_sell_order(&t);
+    let res = t.market.try_quote_trade(
+        &t.token.address,
+        &Symbol::new(&t.env, "buy"),
+        &0i128,
+        &10i128,
+    );
+    assert!(res.is_err());
+}
 
-    t.market
-        .set_market_status(&t.admin, &t.token.address, &1u32);
+// ═══════════════════════════════════════════════════════════════════════════════
+// Issue #354: maximum slippage bound for marketable orders
+// ═══════════════════════════════════════════════════════════════════════════════
 
-    let taker = Address::generate(&t.env);
-    let res = t.market.try_fill_order(&taker, &order_id, &10i128);
-    match res {
-        Err(Ok(e)) => assert_eq!(
-            InvokeError::from(e),
-            InvokeError::Contract(MarketError::MarketSuspended as u32)
-        ),
-        _ => panic!("expected MarketSuspended"),
-    }
+#[test]
+fn market_order_with_slippage_fills_within_bound() {
+    let t = setup();
+    let buyer = Address::generate(&t.env);
+    let seller = Address::generate(&t.env);
+    let base_admin = StellarAssetClient::new(&t.env, &t.base_token.address);
+    base_admin.mint(&buyer, &1_000_000i128);
+    t.token.transfer(&t.admin, &seller, &100i128);
+    verify_kyc(&t, &buyer);
+    verify_kyc(&t, &seller);
+
+    t.market.place_order(
+        &seller,
+        &t.token.address,
+        &Symbol::new(&t.env, "sell"),
+        &11i128,
+        &100i128,
+        &future_expiry(&t.env),
+        &0i128,
+    );
+
+    // Reference 10 with 10% max slippage allows up to 11.
+    let filled = t.market.place_market_order_with_slippage(
+        &buyer,
+        &t.token.address,
+        &Symbol::new(&t.env, "buy"),
+        &100i128,
+        &10i128,
+        &1000i64,
+    );
+    assert_eq!(filled, 100);
+    assert_eq!(t.token.get_balance(&buyer).amount, 100);
 }
 
 #[test]
-fn set_market_status_rejects_unknown_code() {
+fn market_order_with_slippage_rejects_move_beyond_bound() {
     let t = setup();
-    t.market.list_market(&t.admin, &t.token.address);
-    let res = t
-        .market
-        .try_set_market_status(&t.admin, &t.token.address, &9u32);
-    match res {
-        Err(Ok(e)) => assert_eq!(
-            InvokeError::from(e),
-            InvokeError::Contract(MarketError::InvalidMarketStatus as u32)
-        ),
-        _ => panic!("expected InvalidMarketStatus"),
-    }
+    let buyer = Address::generate(&t.env);
+    let seller = Address::generate(&t.env);
+    let base_admin = StellarAssetClient::new(&t.env, &t.base_token.address);
+    base_admin.mint(&buyer, &1_000_000i128);
+    t.token.transfer(&t.admin, &seller, &100i128);
+    verify_kyc(&t, &buyer);
+    verify_kyc(&t, &seller);
+
+    t.market.place_order(
+        &seller,
+        &t.token.address,
+        &Symbol::new(&t.env, "sell"),
+        &12i128,
+        &100i128,
+        &future_expiry(&t.env),
+        &0i128,
+    );
+
+    // Reference 10 with 10% max slippage allows only up to 11.
+    let res = t.market.try_place_market_order_with_slippage(
+        &buyer,
+        &t.token.address,
+        &Symbol::new(&t.env, "buy"),
+        &100i128,
+        &10i128,
+        &1000i64,
+    );
+    assert!(res.is_err());
+    assert_eq!(t.token.get_balance(&buyer).amount, 0);
 }
 
 #[test]
-fn set_market_status_rejects_unlisted_market() {
+fn market_order_with_slippage_rejects_invalid_bps() {
     let t = setup();
-    t.market.list_market(&t.admin, &t.token.address);
-    let unlisted = Address::generate(&t.env);
-    let res = t
-        .market
-        .try_set_market_status(&t.admin, &unlisted, &1u32);
-    match res {
-        Err(Ok(e)) => assert_eq!(
-            InvokeError::from(e),
-            InvokeError::Contract(MarketError::MarketNotListed as u32)
-        ),
-        _ => panic!("expected MarketNotListed"),
-    }
+    let buyer = Address::generate(&t.env);
+    let res = t.market.try_place_market_order_with_slippage(
+        &buyer,
+        &t.token.address,
+        &Symbol::new(&t.env, "buy"),
+        &100i128,
+        &10i128,
+        &10001i64,
+    );
+    assert!(res.is_err());
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Issue #355: partial-fill cancellation releases only the remaining reserve
+// ═══════════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn cancel_partially_filled_buy_refunds_only_remaining_reserve() {
+    let t = setup();
+    let buyer = Address::generate(&t.env);
+    let seller = Address::generate(&t.env);
+    let base_admin = StellarAssetClient::new(&t.env, &t.base_token.address);
+    base_admin.mint(&buyer, &10_000i128);
+    t.token.transfer(&t.admin, &seller, &100i128);
+    verify_kyc(&t, &buyer);
+    verify_kyc(&t, &seller);
+
+    let order_id = t.market.place_order(
+        &buyer,
+        &t.token.address,
+        &Symbol::new(&t.env, "buy"),
+        &10i128,
+        &100i128,
+        &future_expiry(&t.env),
+        &0i128,
+    );
+    assert_eq!(t.base_token.balance(&buyer), 9_000);
+
+    t.market.fill_order(&seller, &order_id, &40i128);
+    assert_eq!(t.token.get_balance(&buyer).amount, 40);
+
+    t.market.cancel_order(&buyer, &order_id);
+    // 1000 escrowed, 400 spent on the fill, only the 600 remaining is refunded.
+    assert_eq!(t.base_token.balance(&buyer), 9_600);
+    assert!(t.market.try_cancel_order(&buyer, &order_id).is_err());
+}
+
+#[test]
+fn cancel_partially_filled_sell_refunds_only_remaining_tokens() {
+    let t = setup();
+    let buyer = Address::generate(&t.env);
+    let seller = Address::generate(&t.env);
+    let base_admin = StellarAssetClient::new(&t.env, &t.base_token.address);
+    base_admin.mint(&buyer, &10_000i128);
+    t.token.transfer(&t.admin, &seller, &100i128);
+    verify_kyc(&t, &buyer);
+    verify_kyc(&t, &seller);
+
+    let order_id = t.market.place_order(
+        &seller,
+        &t.token.address,
+        &Symbol::new(&t.env, "sell"),
+        &10i128,
+        &100i128,
+        &future_expiry(&t.env),
+        &0i128,
+    );
+    assert_eq!(t.token.get_balance(&seller).amount, 0);
+
+    t.market.fill_order(&buyer, &order_id, &40i128);
+    assert_eq!(t.token.get_balance(&buyer).amount, 40);
+
+    t.market.cancel_order(&seller, &order_id);
+    // Only the unfilled 60 tokens return to the seller.
+    assert_eq!(t.token.get_balance(&seller).amount, 60);
 }

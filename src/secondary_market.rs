@@ -50,6 +50,39 @@ pub enum MarketError {
     SelfTrade = 20,
     // Issue #150: oracle price validation.
     OraclePriceDeviation = 21,
+    // Issue #356: per-market trading status and listing validation.
+    MarketNotListed = 22,
+    MarketSuspended = 23,
+    MarketDelisted = 24,
+    InvalidMarketStatus = 25,
+}
+
+/// Issue #356: lifecycle status of a listed market.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MarketStatus {
+    Active,
+    Suspended,
+    Delisted,
+}
+
+impl MarketStatus {
+    pub fn code(&self) -> u32 {
+        match self {
+            MarketStatus::Active => 0,
+            MarketStatus::Suspended => 1,
+            MarketStatus::Delisted => 2,
+        }
+    }
+
+    pub fn from_code(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(MarketStatus::Active),
+            1 => Some(MarketStatus::Suspended),
+            2 => Some(MarketStatus::Delisted),
+            _ => None,
+        }
+    }
 }
 
 #[contracttype]
@@ -149,6 +182,25 @@ pub struct OrderBookDepth {
     pub levels: Vec<OrderBookLevel>,
 }
 
+/// Issue #353: quote-only preview of a proposed trade against the book.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TradeQuote {
+    pub side: Symbol,
+    pub requested_amount: i128,
+    pub fillable_amount: i128,
+    pub total_value: i128,
+    /// Volume-weighted average execution price (0 when nothing fills).
+    pub average_price: i128,
+    /// Best resting price on the opposing side (0 when the book is empty).
+    pub best_price: i128,
+    /// Worst price paid in the simulated fills (0 when nothing fills).
+    pub worst_price: i128,
+    /// Average-price impact from `best_price`, in basis points.
+    pub price_impact_bps: i64,
+    pub fully_filled: bool,
+}
+
 /// Issue #147: parameters of the price-deviation circuit breaker.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -238,6 +290,9 @@ pub enum DataKey {
     // Issue #150: price oracles.
     PriceOracle(Address), // configured oracle address per token
     OraclePrice(Address), // latest OraclePrice per token
+    // Issue #356: listing registry and per-market trading status.
+    ListedMarkets,         // Vec<Address> of listed markets
+    MarketStatus(Address), // MarketStatus per listed token
 }
 
 #[contract]
@@ -342,6 +397,114 @@ impl SecondaryMarket {
             .set(&Symbol::new(&env, "admin"), &new_admin);
     }
 
+    // ── Issue #356: listing and per-market trading status ──────────────────
+
+    /// List `token_address` for trading with `Active` status (admin only).
+    ///
+    /// Listing is idempotent; listing an already-listed token resets its
+    /// status to `Active`, which is how a delisted market is re-enabled.
+    pub fn list_market(env: Env, auth: Address, token_address: Address) {
+        crate::shared_admin::require_admin(&env, &auth);
+        Self::check_version(&env);
+
+        let mut listed: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::ListedMarkets)
+            .unwrap_or(Vec::new(&env));
+        if !listed.iter().any(|a| a.clone() == token_address) {
+            listed.push_back(token_address.clone());
+            env.storage()
+                .instance()
+                .set(&DataKey::ListedMarkets, &listed);
+        }
+        env.storage().instance().set(
+            &DataKey::MarketStatus(token_address.clone()),
+            &MarketStatus::Active,
+        );
+
+        env.events().publish(
+            (Symbol::new(&env, "market_listed"), token_address),
+            env.ledger().timestamp(),
+        );
+    }
+
+    /// Update the trading status of a listed market (admin only).
+    ///
+    /// `status` is the numeric code: 0 = Active, 1 = Suspended, 2 = Delisted.
+    pub fn set_market_status(env: Env, auth: Address, token_address: Address, status: u32) {
+        crate::shared_admin::require_admin(&env, &auth);
+        Self::check_version(&env);
+
+        let new_status = MarketStatus::from_code(status)
+            .unwrap_or_else(|| panic_with_error!(&env, MarketError::InvalidMarketStatus));
+
+        if !Self::market_is_listed(&env, &token_address) {
+            panic_with_error!(&env, MarketError::MarketNotListed);
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey::MarketStatus(token_address.clone()), &new_status);
+
+        env.events().publish(
+            (Symbol::new(&env, "market_status_updated"), token_address),
+            (new_status.code(), env.ledger().timestamp()),
+        );
+    }
+
+    /// Trading status code for `token_address`.
+    ///
+    /// While the listing registry is empty every token reports `Active`, which
+    /// keeps deployments that predate listing validation trading. Once an admin
+    /// lists markets, tokens that are absent from the registry report
+    /// `Delisted`.
+    pub fn get_market_status(env: Env, token_address: Address) -> u32 {
+        if !Self::market_is_listed(&env, &token_address) {
+            return MarketStatus::Delisted.code();
+        }
+        Self::market_status(&env, &token_address).code()
+    }
+
+    /// Whether `token_address` is present in the listing registry.
+    pub fn is_market_listed(env: Env, token_address: Address) -> bool {
+        Self::market_is_listed(&env, &token_address)
+    }
+
+    fn market_is_listed(env: &Env, token_address: &Address) -> bool {
+        let listed: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::ListedMarkets)
+            .unwrap_or(Vec::new(env));
+        // An empty registry predates listing validation, so every token keeps
+        // trading until an admin explicitly lists markets.
+        listed.is_empty() || listed.iter().any(|a| a.clone() == *token_address)
+    }
+
+    fn market_status(env: &Env, token_address: &Address) -> MarketStatus {
+        env.storage()
+            .instance()
+            .get(&DataKey::MarketStatus(token_address.clone()))
+            .unwrap_or(MarketStatus::Active)
+    }
+
+    fn require_market_tradable(env: &Env, token_address: &Address) {
+        if !Self::market_is_listed(env, token_address) {
+            panic_with_error!(env, MarketError::MarketNotListed);
+        }
+        match Self::market_status(env, token_address) {
+            MarketStatus::Active => {}
+            MarketStatus::Suspended => panic_with_error!(env, MarketError::MarketSuspended),
+            MarketStatus::Delisted => panic_with_error!(env, MarketError::MarketDelisted),
+        }
+    }
+
+    fn market_is_tradable(env: &Env, token_address: &Address) -> bool {
+        Self::market_is_listed(env, token_address)
+            && Self::market_status(env, token_address) == MarketStatus::Active
+    }
+
     pub fn place_order(
         env: Env,
         maker: Address,
@@ -360,6 +523,7 @@ impl SecondaryMarket {
         if config.is_paused {
             panic_with_error!(&env, MarketError::TradingPaused);
         }
+        Self::require_market_tradable(&env, &token_address);
 
         // 1. Compliance & Halt Checks
         Self::check_trading_halt(&env, &config, &token_address);
@@ -479,6 +643,7 @@ impl SecondaryMarket {
         if config.is_paused {
             panic_with_error!(&env, MarketError::TradingPaused);
         }
+        Self::require_market_tradable(&env, &order.token_address);
 
         // Issue #149: reject wash trades before any compliance or balance work.
         if taker == order.maker {
@@ -676,6 +841,57 @@ impl SecondaryMarket {
         amount: i128,
         limit_price: i128,
     ) -> i128 {
+        Self::execute_market_order(env, taker, token_address, side, amount, limit_price)
+    }
+
+    /// Issue #354: marketable order with an explicit maximum slippage bound in
+    /// basis points around `reference_price`. For buys the worst accepted price
+    /// is `reference_price * (1 + bps)`; for sells it is
+    /// `reference_price * (1 - bps)`. The derived limit price is then enforced
+    /// on every fill exactly like `place_market_order`.
+    pub fn place_market_order_with_slippage(
+        env: Env,
+        taker: Address,
+        token_address: Address,
+        side: Symbol,
+        amount: i128,
+        reference_price: i128,
+        max_slippage_bps: i64,
+    ) -> i128 {
+        if reference_price <= 0 {
+            panic_with_error!(&env, MarketError::InvalidParameters);
+        }
+        if max_slippage_bps < 0 || max_slippage_bps > 10000 {
+            panic_with_error!(&env, MarketError::InvalidParameters);
+        }
+
+        let is_buy = side == Symbol::new(&env, "buy");
+        let is_sell = side == Symbol::new(&env, "sell");
+        if !is_buy && !is_sell {
+            panic_with_error!(&env, MarketError::InvalidOrder);
+        }
+
+        let delta = (reference_price * max_slippage_bps as i128) / 10000;
+        let limit_price = if is_buy {
+            reference_price + delta
+        } else {
+            reference_price - delta
+        };
+        if limit_price <= 0 {
+            panic_with_error!(&env, MarketError::InvalidParameters);
+        }
+
+        Self::execute_market_order(env, taker, token_address, side, amount, limit_price)
+    }
+
+    fn execute_market_order(
+        env: Env,
+        taker: Address,
+        token_address: Address,
+        side: Symbol,
+        amount: i128,
+        limit_price: i128,
+    ) -> i128 {
         taker.require_auth();
 
         Self::check_version(&env);
@@ -688,6 +904,7 @@ impl SecondaryMarket {
         if config.is_paused {
             panic_with_error!(&env, MarketError::TradingPaused);
         }
+        Self::require_market_tradable(&env, &token_address);
 
         Self::check_trading_halt(&env, &config, &token_address);
         Self::check_compliance(&env, &config, &taker, &token_address);
@@ -795,6 +1012,258 @@ impl SecondaryMarket {
         filled_total
     }
 
+    /// Issue #352: immediate-or-cancel limit order. The order executes against
+    /// the opposing book for as much as possible at `price` or better, then the
+    /// unfilled remainder is cancelled instead of resting on the book. No funds
+    /// are escrowed for the cancelled remainder. Returns the filled amount (0
+    /// when no resting order matches at the limit price).
+    pub fn place_ioc_order(
+        env: Env,
+        taker: Address,
+        token_address: Address,
+        side: Symbol,
+        price: i128,
+        amount: i128,
+    ) -> i128 {
+        taker.require_auth();
+
+        Self::check_version(&env);
+
+        let config: MarketConfig = env
+            .storage()
+            .instance()
+            .get(&DataKey::Config)
+            .unwrap_or_else(|| panic_with_error!(&env, MarketError::MarketNotInitialized));
+        if config.is_paused {
+            panic_with_error!(&env, MarketError::TradingPaused);
+        }
+
+        Self::check_trading_halt(&env, &config, &token_address);
+        Self::check_compliance(&env, &config, &taker, &token_address);
+
+        let is_buy = side == Symbol::new(&env, "buy");
+        let is_sell = side == Symbol::new(&env, "sell");
+        if !is_buy && !is_sell {
+            panic_with_error!(&env, MarketError::InvalidOrder);
+        }
+        if amount < config.min_order_size {
+            panic_with_error!(&env, MarketError::MinOrderSizeNotMet);
+        }
+        if price <= 0 {
+            panic_with_error!(&env, MarketError::InvalidOrder);
+        }
+
+        Self::validate_order_price(&env, &config, &token_address, price);
+        Self::enforce_circuit_breaker(&env, &token_address, None);
+
+        Self::auto_prune_expired_orders(&env);
+
+        let resting_is_bid = is_sell;
+        let mut remaining = amount;
+        let mut filled_total: i128 = 0;
+
+        while remaining > 0 {
+            let mut order =
+                match Self::best_opposing_order(&env, &token_address, resting_is_bid, &taker) {
+                    Some(order) => order,
+                    None => break,
+                };
+
+            let within_limit = if is_buy {
+                order.price <= price
+            } else {
+                order.price >= price
+            };
+            if !within_limit {
+                break;
+            }
+
+            let available = order.amount - order.filled_amount;
+            if available <= 0 {
+                break;
+            }
+            let fill = if available < remaining {
+                available
+            } else {
+                remaining
+            };
+
+            Self::settle_fill(&env, &taker, &mut order, fill, &config);
+
+            env.events().publish(
+                (Symbol::new(&env, "ioc_order_filled"), token_address.clone()),
+                (order.id, fill, order.price, env.ledger().timestamp()),
+            );
+
+            remaining -= fill;
+            filled_total += fill;
+        }
+
+        if remaining > 0 {
+            env.events().publish(
+                (Symbol::new(&env, "ioc_order_cancelled"), token_address.clone()),
+                (
+                    taker.clone(),
+                    side.clone(),
+                    price,
+                    remaining,
+                    env.ledger().timestamp(),
+                ),
+            );
+        }
+
+        filled_total
+    }
+
+    /// Issue #353: quote-only preview of a proposed trade. Walks the opposing
+    /// book in price-time priority up to `limit_price` and returns the expected
+    /// fills, value, average/worst price and price impact in basis points. This
+    /// function never changes storage or balances.
+    pub fn quote_trade(
+        env: Env,
+        token_address: Address,
+        side: Symbol,
+        amount: i128,
+        limit_price: i128,
+    ) -> TradeQuote {
+        let is_buy = side == Symbol::new(&env, "buy");
+        let is_sell = side == Symbol::new(&env, "sell");
+        if !is_buy && !is_sell {
+            panic_with_error!(&env, MarketError::InvalidOrder);
+        }
+        if amount <= 0 || limit_price <= 0 {
+            panic_with_error!(&env, MarketError::InvalidParameters);
+        }
+
+        let resting_is_bid = is_sell;
+        let orders = Self::sorted_opposing_orders(&env, &token_address, resting_is_bid);
+
+        let mut best_price: i128 = 0;
+        let mut worst_price: i128 = 0;
+        let mut remaining = amount;
+        let mut filled_amount: i128 = 0;
+        let mut total_value: i128 = 0;
+
+        for order in orders.iter() {
+            if remaining <= 0 {
+                break;
+            }
+            let within_limit = if is_buy {
+                order.price <= limit_price
+            } else {
+                order.price >= limit_price
+            };
+            if !within_limit {
+                break;
+            }
+            if best_price == 0 {
+                best_price = order.price;
+            }
+
+            let available = order.amount - order.filled_amount;
+            if available <= 0 {
+                continue;
+            }
+            let fill = if available < remaining {
+                available
+            } else {
+                remaining
+            };
+            total_value += fill * order.price;
+            filled_amount += fill;
+            remaining -= fill;
+            worst_price = order.price;
+        }
+
+        let average_price = if filled_amount > 0 {
+            total_value / filled_amount
+        } else {
+            0
+        };
+        let price_impact_bps = if best_price > 0 && filled_amount > 0 {
+            let diff = if average_price >= best_price {
+                average_price - best_price
+            } else {
+                best_price - average_price
+            };
+            ((diff * 10000) / best_price) as i64
+        } else {
+            0
+        };
+
+        TradeQuote {
+            side,
+            requested_amount: amount,
+            fillable_amount: filled_amount,
+            total_value,
+            average_price,
+            best_price,
+            worst_price,
+            price_impact_bps,
+            fully_filled: filled_amount == amount,
+        }
+    }
+
+    /// All active, unexpired resting orders on one side of the book, sorted by
+    /// price-time priority (best price first, then oldest, then lowest id).
+    fn sorted_opposing_orders(
+        env: &Env,
+        token_address: &Address,
+        resting_is_bid: bool,
+    ) -> Vec<Order> {
+        let count: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::OrderCount)
+            .unwrap_or(0);
+        let now = env.ledger().timestamp();
+        let want_side = if resting_is_bid {
+            Symbol::new(env, "buy")
+        } else {
+            Symbol::new(env, "sell")
+        };
+
+        let mut sorted: Vec<Order> = Vec::new(env);
+        for id in 1..=count {
+            if let Some(order) = env
+                .storage()
+                .temporary()
+                .get::<DataKey, Order>(&DataKey::Order(id))
+            {
+                if !order.is_active
+                    || order.expires_at <= now
+                    || order.token_address != *token_address
+                    || order.side != want_side
+                {
+                    continue;
+                }
+                // Insertion sort keeps price-time priority without relying on
+                // a host-provided sort function.
+                let mut pos = sorted.len();
+                while pos > 0 {
+                    let prev = sorted.get(pos - 1).unwrap();
+                    let prev_before = if order.price != prev.price {
+                        if resting_is_bid {
+                            order.price < prev.price
+                        } else {
+                            order.price > prev.price
+                        }
+                    } else if order.created_at != prev.created_at {
+                        order.created_at < prev.created_at
+                    } else {
+                        order.id < prev.id
+                    };
+                    if !prev_before {
+                        break;
+                    }
+                    pos -= 1;
+                }
+                sorted.insert(pos, order);
+            }
+        }
+        sorted
+    }
+
     /// Execute a TWAP (time-weighted average price) order: split `total_amount`
     /// into `num_slices` equal slices and fill each slice at the best available
     /// price within `limit_price`. Slices execute sequentially in a single
@@ -823,6 +1292,7 @@ impl SecondaryMarket {
         if config.is_paused {
             panic_with_error!(&env, MarketError::TradingPaused);
         }
+        Self::require_market_tradable(&env, &token_address);
 
         let is_buy = side == Symbol::new(&env, "buy");
         let is_sell = side == Symbol::new(&env, "sell");
@@ -1133,6 +1603,7 @@ impl SecondaryMarket {
         if config.is_paused {
             panic_with_error!(&env, MarketError::TradingPaused);
         }
+        Self::require_market_tradable(&env, &token_address);
 
         Self::check_trading_halt(&env, &config, &token_address);
         Self::check_compliance(&env, &config, &owner, &token_address);
@@ -1258,6 +1729,9 @@ impl SecondaryMarket {
         let last_price = Self::read_last_price(&env, &token_address);
         let now = env.ledger().timestamp();
         let config = Self::read_config(&env);
+        // Suspended/delisted markets do not activate new orders; expiries and
+        // refunds below still run.
+        let market_tradable = Self::market_is_tradable(&env, &token_address);
 
         for id in 1..=count {
             let mut cond: ConditionalOrder =
@@ -1297,7 +1771,7 @@ impl SecondaryMarket {
                 OrderCondition::TakeProfit(trigger) => last_price >= *trigger,
                 OrderCondition::None => false,
             };
-            if !triggered {
+            if !triggered || !market_tradable {
                 continue;
             }
 

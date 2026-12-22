@@ -98,6 +98,12 @@ export interface CliDeps {
   createHorizonServer?: (
     horizonUrl: string
   ) => Pick<Horizon.Server, 'loadAccount' | 'submitTransaction'>;
+  /**
+   * Confirmation seam for mainnet write commands. Receives the command name
+   * and network, and resolves true only when the operator confirmed. Tests
+   * inject this instead of driving stdin.
+   */
+  confirmMainnet?: (command: string, network: string) => Promise<boolean>;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -149,6 +155,12 @@ Commands:
 
 Transaction commands accept --json to print one JSON object to stdout with
 { ok, command, network, hash, ledger, ...ids }. Progress logs go to stderr.
+
+Mainnet safety:
+  Write commands (create-pool, liquidate) on --network mainnet require an
+explicit confirmation. Pass --confirm-mainnet for non-interactive use, or
+answer the confirmation prompt when running in a terminal. Without
+confirmation the command exits 2 before any network call or submission.
 
 Global Options:
   --interactive, -i   Launch guided interactive prompt mode
@@ -292,6 +304,9 @@ Options:
   --horizon-url <url>    Horizon server URL (optional, overrides default for network)
   --slippage <slippage>  Slippage tolerance as a decimal (default: 0.01 for 1%)
   --json                 Emit one JSON object with the transaction identifiers
+  --confirm-mainnet      Explicitly confirm a write operation on mainnet
+                         (otherwise mainnet prompts, or fails with exit 2
+                         when no terminal is attached)
   --help, -h             Show this help message
 `);
 }
@@ -318,6 +333,9 @@ Options:
   --horizon-url <url>           Horizon server URL (optional, overrides default for network)
   --force                       Skip collateralization check and liquidate unconditionally
   --json                        Emit one JSON object with the transaction identifiers
+  --confirm-mainnet             Explicitly confirm a write operation on mainnet
+                                (otherwise mainnet prompts, or fails with exit 2
+                                when no terminal is attached)
   --help, -h                    Show this help message
 `);
 }
@@ -342,6 +360,66 @@ function parseArgs(args: string[]): Record<string, string> {
     }
   }
   return options;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Mainnet write-operation confirmation
+// ─────────────────────────────────────────────────────────────────────────────
+
+const MAINNET_CONFIRM_FLAG = 'confirm-mainnet';
+
+/**
+ * Guard for write commands on mainnet. Non-mainnet networks pass straight
+ * through. On mainnet the caller must either pass `--confirm-mainnet`, confirm
+ * through the injected test seam, or type `confirm` at the prompt. Any other
+ * outcome throws CliValidationError (exit 2) before the command touches the
+ * network or submits a transaction.
+ */
+async function requireMainnetConfirmation(
+  command: 'create-pool' | 'liquidate',
+  networkName: string,
+  options: Record<string, string>,
+  deps: CliDeps
+): Promise<void> {
+  if (networkName !== 'mainnet') return;
+  if (options[MAINNET_CONFIRM_FLAG] === 'true') return;
+
+  if (deps.confirmMainnet) {
+    const confirmed = await deps.confirmMainnet(command, networkName);
+    if (!confirmed) {
+      throw new CliValidationError(
+        `Mainnet ${command} was not confirmed. Pass --confirm-mainnet to confirm.`
+      );
+    }
+    return;
+  }
+
+  if (!process.stdin.isTTY) {
+    throw new CliValidationError(
+      `Refusing to run ${command} on mainnet without confirmation. ` +
+        `Pass --confirm-mainnet (or use --interactive) to confirm.`
+    );
+  }
+
+  const output = jsonMode ? process.stderr : process.stdout;
+  const rl = readline.createInterface({ input: process.stdin, output });
+  let answer = '';
+  try {
+    answer = await new Promise<string>((resolve) => {
+      rl.question(
+        `Mainnet write operation (${command}). Type "confirm" to continue: `,
+        resolve
+      );
+    });
+  } finally {
+    rl.close();
+  }
+
+  if (answer.trim().toLowerCase() !== 'confirm') {
+    throw new CliValidationError(
+      `Mainnet ${command} was not confirmed. Pass --confirm-mainnet to confirm.`
+    );
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -664,6 +742,25 @@ export async function runInteractive(
       return;
     }
 
+    // Mainnet write operations require a second, explicit typed confirmation.
+    if (options['network'] === 'mainnet') {
+      const mainnetConfirm = await prompt(
+        rl,
+        'MAINNET write operation — type "confirm" to continue',
+        {
+          description: 'This will submit a real transaction on Stellar mainnet',
+          validate: (value) =>
+            value === 'confirm' ? null : 'Type "confirm" exactly to run on mainnet',
+        }
+      );
+      if (mainnetConfirm !== 'confirm') {
+        console.log('\nOperation cancelled.');
+        closeIfOwned();
+        return;
+      }
+      options[MAINNET_CONFIRM_FLAG] = 'true';
+    }
+
     // Convert options map back to flat arg array for the existing runners
     const argArray = Object.entries(options).flatMap(([k, v]) =>
       v === 'true' ? [`--${k}`] : [`--${k}`, v]
@@ -753,6 +850,8 @@ async function runCreatePool(
 
   const assetA = parseAsset(assetAStr);
   const assetB = parseAsset(assetBStr);
+
+  await requireMainnetConfirmation('create-pool', networkName, options, deps);
 
   // Sort assets lexicographically
   let sortedAssetA = assetA;
@@ -885,7 +984,8 @@ async function runCreatePool(
 // ─────────────────────────────────────────────────────────────────────────────
 
 async function runLiquidate(
-  args: string[]
+  args: string[],
+  deps: CliDeps = {}
 ): Promise<TransactionIdentifierOutput | undefined> {
   if (args.includes('--help') || args.includes('-h')) {
     printLiquidateHelp();
@@ -938,6 +1038,8 @@ async function runLiquidate(
   logInfo(`Admin Account: ${adminKeypair.publicKey()}`);
   logInfo(`Asset ID: ${assetId}`);
   logInfo(`Custody Validator: ${custodyValidatorId}`);
+
+  await requireMainnetConfirmation('liquidate', networkName, options, deps);
 
   // Instantiate CustodyClient
   const custodyClient = new CustodyClient(
@@ -1269,7 +1371,7 @@ export async function runCli(
       txResult = await runCreatePool(commandArgs, deps);
     } else if (command === 'liquidate') {
       jsonMode = wantsJson;
-      txResult = await runLiquidate(commandArgs);
+      txResult = await runLiquidate(commandArgs, deps);
     } else if (command === 'generate-types') {
       await runGenerateTypes(commandArgs);
     } else if (command === 'verify-contracts') {

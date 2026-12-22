@@ -2810,3 +2810,182 @@ fn order_book_depth_invalid_side_rejected() {
     );
     assert!(res.is_err());
 }
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Issue #356: per-market trading status and listing validation
+// ═══════════════════════════════════════════════════════════════════════════════
+
+fn place_sell_order(t: &TestEnv) -> u64 {
+    t.market.place_order(
+        &t.admin,
+        &t.token.address,
+        &Symbol::new(&t.env, "sell"),
+        &100i128,
+        &50i128,
+        &future_expiry(&t.env),
+        &0i128,
+    )
+}
+
+#[test]
+fn unlisted_market_defaults_to_active_for_backwards_compatibility() {
+    let t = setup();
+    assert_eq!(t.market.get_market_status(&t.token.address), 0);
+    assert!(t.market.is_market_listed(&t.token.address));
+}
+
+#[test]
+fn list_market_records_active_status() {
+    let t = setup();
+    t.market.list_market(&t.admin, &t.token.address);
+    assert!(t.market.is_market_listed(&t.token.address));
+    assert_eq!(t.market.get_market_status(&t.token.address), 0);
+}
+
+#[test]
+#[should_panic]
+fn list_market_requires_admin() {
+    let t = setup();
+    let attacker = Address::generate(&t.env);
+    t.market.list_market(&attacker, &t.token.address);
+}
+
+#[test]
+fn suspended_market_rejects_new_orders() {
+    let t = setup();
+    t.market.list_market(&t.admin, &t.token.address);
+    t.market
+        .set_market_status(&t.admin, &t.token.address, &1u32);
+
+    let res = t.market.try_place_order(
+        &t.admin,
+        &t.token.address,
+        &Symbol::new(&t.env, "sell"),
+        &100i128,
+        &50i128,
+        &future_expiry(&t.env),
+        &0i128,
+    );
+    match res {
+        Err(Ok(e)) => assert_eq!(
+            InvokeError::from(e),
+            InvokeError::Contract(MarketError::MarketSuspended as u32)
+        ),
+        _ => panic!("expected MarketSuspended"),
+    }
+}
+
+#[test]
+fn delisted_market_rejects_new_orders() {
+    let t = setup();
+    t.market.list_market(&t.admin, &t.token.address);
+    t.market
+        .set_market_status(&t.admin, &t.token.address, &2u32);
+
+    let res = t.market.try_place_order(
+        &t.admin,
+        &t.token.address,
+        &Symbol::new(&t.env, "sell"),
+        &100i128,
+        &50i128,
+        &future_expiry(&t.env),
+        &0i128,
+    );
+    match res {
+        Err(Ok(e)) => assert_eq!(
+            InvokeError::from(e),
+            InvokeError::Contract(MarketError::MarketDelisted as u32)
+        ),
+        _ => panic!("expected MarketDelisted"),
+    }
+}
+
+#[test]
+fn unlisted_token_is_rejected_once_a_registry_exists() {
+    let t = setup();
+    t.market.list_market(&t.admin, &t.token.address);
+    let unlisted = Address::generate(&t.env);
+
+    let res = t.market.try_place_order(
+        &t.admin,
+        &unlisted,
+        &Symbol::new(&t.env, "sell"),
+        &100i128,
+        &50i128,
+        &future_expiry(&t.env),
+        &0i128,
+    );
+    match res {
+        Err(Ok(e)) => assert_eq!(
+            InvokeError::from(e),
+            InvokeError::Contract(MarketError::MarketNotListed as u32)
+        ),
+        _ => panic!("expected MarketNotListed"),
+    }
+}
+
+#[test]
+fn relisting_reactivates_a_delisted_market() {
+    let t = setup();
+    t.market.list_market(&t.admin, &t.token.address);
+    t.market
+        .set_market_status(&t.admin, &t.token.address, &2u32);
+    t.market.list_market(&t.admin, &t.token.address);
+
+    assert_eq!(t.market.get_market_status(&t.token.address), 0);
+    let id = place_sell_order(&t);
+    assert_eq!(id, 1);
+}
+
+#[test]
+fn suspended_market_rejects_order_execution() {
+    let t = setup();
+    t.market.list_market(&t.admin, &t.token.address);
+    let order_id = place_sell_order(&t);
+
+    t.market
+        .set_market_status(&t.admin, &t.token.address, &1u32);
+
+    let taker = Address::generate(&t.env);
+    let res = t.market.try_fill_order(&taker, &order_id, &10i128);
+    match res {
+        Err(Ok(e)) => assert_eq!(
+            InvokeError::from(e),
+            InvokeError::Contract(MarketError::MarketSuspended as u32)
+        ),
+        _ => panic!("expected MarketSuspended"),
+    }
+}
+
+#[test]
+fn set_market_status_rejects_unknown_code() {
+    let t = setup();
+    t.market.list_market(&t.admin, &t.token.address);
+    let res = t
+        .market
+        .try_set_market_status(&t.admin, &t.token.address, &9u32);
+    match res {
+        Err(Ok(e)) => assert_eq!(
+            InvokeError::from(e),
+            InvokeError::Contract(MarketError::InvalidMarketStatus as u32)
+        ),
+        _ => panic!("expected InvalidMarketStatus"),
+    }
+}
+
+#[test]
+fn set_market_status_rejects_unlisted_market() {
+    let t = setup();
+    t.market.list_market(&t.admin, &t.token.address);
+    let unlisted = Address::generate(&t.env);
+    let res = t
+        .market
+        .try_set_market_status(&t.admin, &unlisted, &1u32);
+    match res {
+        Err(Ok(e)) => assert_eq!(
+            InvokeError::from(e),
+            InvokeError::Contract(MarketError::MarketNotListed as u32)
+        ),
+        _ => panic!("expected MarketNotListed"),
+    }
+}

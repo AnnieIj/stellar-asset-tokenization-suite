@@ -50,6 +50,39 @@ pub enum MarketError {
     SelfTrade = 20,
     // Issue #150: oracle price validation.
     OraclePriceDeviation = 21,
+    // Issue #356: per-market trading status and listing validation.
+    MarketNotListed = 22,
+    MarketSuspended = 23,
+    MarketDelisted = 24,
+    InvalidMarketStatus = 25,
+}
+
+/// Issue #356: lifecycle status of a listed market.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MarketStatus {
+    Active,
+    Suspended,
+    Delisted,
+}
+
+impl MarketStatus {
+    pub fn code(&self) -> u32 {
+        match self {
+            MarketStatus::Active => 0,
+            MarketStatus::Suspended => 1,
+            MarketStatus::Delisted => 2,
+        }
+    }
+
+    pub fn from_code(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(MarketStatus::Active),
+            1 => Some(MarketStatus::Suspended),
+            2 => Some(MarketStatus::Delisted),
+            _ => None,
+        }
+    }
 }
 
 #[contracttype]
@@ -257,6 +290,9 @@ pub enum DataKey {
     // Issue #150: price oracles.
     PriceOracle(Address), // configured oracle address per token
     OraclePrice(Address), // latest OraclePrice per token
+    // Issue #356: listing registry and per-market trading status.
+    ListedMarkets,         // Vec<Address> of listed markets
+    MarketStatus(Address), // MarketStatus per listed token
 }
 
 #[contract]
@@ -361,6 +397,114 @@ impl SecondaryMarket {
             .set(&Symbol::new(&env, "admin"), &new_admin);
     }
 
+    // ── Issue #356: listing and per-market trading status ──────────────────
+
+    /// List `token_address` for trading with `Active` status (admin only).
+    ///
+    /// Listing is idempotent; listing an already-listed token resets its
+    /// status to `Active`, which is how a delisted market is re-enabled.
+    pub fn list_market(env: Env, auth: Address, token_address: Address) {
+        crate::shared_admin::require_admin(&env, &auth);
+        Self::check_version(&env);
+
+        let mut listed: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::ListedMarkets)
+            .unwrap_or(Vec::new(&env));
+        if !listed.iter().any(|a| a.clone() == token_address) {
+            listed.push_back(token_address.clone());
+            env.storage()
+                .instance()
+                .set(&DataKey::ListedMarkets, &listed);
+        }
+        env.storage().instance().set(
+            &DataKey::MarketStatus(token_address.clone()),
+            &MarketStatus::Active,
+        );
+
+        env.events().publish(
+            (Symbol::new(&env, "market_listed"), token_address),
+            env.ledger().timestamp(),
+        );
+    }
+
+    /// Update the trading status of a listed market (admin only).
+    ///
+    /// `status` is the numeric code: 0 = Active, 1 = Suspended, 2 = Delisted.
+    pub fn set_market_status(env: Env, auth: Address, token_address: Address, status: u32) {
+        crate::shared_admin::require_admin(&env, &auth);
+        Self::check_version(&env);
+
+        let new_status = MarketStatus::from_code(status)
+            .unwrap_or_else(|| panic_with_error!(&env, MarketError::InvalidMarketStatus));
+
+        if !Self::market_is_listed(&env, &token_address) {
+            panic_with_error!(&env, MarketError::MarketNotListed);
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey::MarketStatus(token_address.clone()), &new_status);
+
+        env.events().publish(
+            (Symbol::new(&env, "market_status_updated"), token_address),
+            (new_status.code(), env.ledger().timestamp()),
+        );
+    }
+
+    /// Trading status code for `token_address`.
+    ///
+    /// While the listing registry is empty every token reports `Active`, which
+    /// keeps deployments that predate listing validation trading. Once an admin
+    /// lists markets, tokens that are absent from the registry report
+    /// `Delisted`.
+    pub fn get_market_status(env: Env, token_address: Address) -> u32 {
+        if !Self::market_is_listed(&env, &token_address) {
+            return MarketStatus::Delisted.code();
+        }
+        Self::market_status(&env, &token_address).code()
+    }
+
+    /// Whether `token_address` is present in the listing registry.
+    pub fn is_market_listed(env: Env, token_address: Address) -> bool {
+        Self::market_is_listed(&env, &token_address)
+    }
+
+    fn market_is_listed(env: &Env, token_address: &Address) -> bool {
+        let listed: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::ListedMarkets)
+            .unwrap_or(Vec::new(env));
+        // An empty registry predates listing validation, so every token keeps
+        // trading until an admin explicitly lists markets.
+        listed.is_empty() || listed.iter().any(|a| a.clone() == *token_address)
+    }
+
+    fn market_status(env: &Env, token_address: &Address) -> MarketStatus {
+        env.storage()
+            .instance()
+            .get(&DataKey::MarketStatus(token_address.clone()))
+            .unwrap_or(MarketStatus::Active)
+    }
+
+    fn require_market_tradable(env: &Env, token_address: &Address) {
+        if !Self::market_is_listed(env, token_address) {
+            panic_with_error!(env, MarketError::MarketNotListed);
+        }
+        match Self::market_status(env, token_address) {
+            MarketStatus::Active => {}
+            MarketStatus::Suspended => panic_with_error!(env, MarketError::MarketSuspended),
+            MarketStatus::Delisted => panic_with_error!(env, MarketError::MarketDelisted),
+        }
+    }
+
+    fn market_is_tradable(env: &Env, token_address: &Address) -> bool {
+        Self::market_is_listed(env, token_address)
+            && Self::market_status(env, token_address) == MarketStatus::Active
+    }
+
     pub fn place_order(
         env: Env,
         maker: Address,
@@ -379,6 +523,7 @@ impl SecondaryMarket {
         if config.is_paused {
             panic_with_error!(&env, MarketError::TradingPaused);
         }
+        Self::require_market_tradable(&env, &token_address);
 
         // 1. Compliance & Halt Checks
         Self::check_trading_halt(&env, &config, &token_address);
@@ -498,6 +643,7 @@ impl SecondaryMarket {
         if config.is_paused {
             panic_with_error!(&env, MarketError::TradingPaused);
         }
+        Self::require_market_tradable(&env, &order.token_address);
 
         // Issue #149: reject wash trades before any compliance or balance work.
         if taker == order.maker {
@@ -758,6 +904,7 @@ impl SecondaryMarket {
         if config.is_paused {
             panic_with_error!(&env, MarketError::TradingPaused);
         }
+        Self::require_market_tradable(&env, &token_address);
 
         Self::check_trading_halt(&env, &config, &token_address);
         Self::check_compliance(&env, &config, &taker, &token_address);
@@ -1145,6 +1292,7 @@ impl SecondaryMarket {
         if config.is_paused {
             panic_with_error!(&env, MarketError::TradingPaused);
         }
+        Self::require_market_tradable(&env, &token_address);
 
         let is_buy = side == Symbol::new(&env, "buy");
         let is_sell = side == Symbol::new(&env, "sell");
@@ -1455,6 +1603,7 @@ impl SecondaryMarket {
         if config.is_paused {
             panic_with_error!(&env, MarketError::TradingPaused);
         }
+        Self::require_market_tradable(&env, &token_address);
 
         Self::check_trading_halt(&env, &config, &token_address);
         Self::check_compliance(&env, &config, &owner, &token_address);
@@ -1580,6 +1729,9 @@ impl SecondaryMarket {
         let last_price = Self::read_last_price(&env, &token_address);
         let now = env.ledger().timestamp();
         let config = Self::read_config(&env);
+        // Suspended/delisted markets do not activate new orders; expiries and
+        // refunds below still run.
+        let market_tradable = Self::market_is_tradable(&env, &token_address);
 
         for id in 1..=count {
             let mut cond: ConditionalOrder =
@@ -1619,7 +1771,7 @@ impl SecondaryMarket {
                 OrderCondition::TakeProfit(trigger) => last_price >= *trigger,
                 OrderCondition::None => false,
             };
-            if !triggered {
+            if !triggered || !market_tradable {
                 continue;
             }
 

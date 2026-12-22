@@ -63,6 +63,8 @@ export interface TransactionIdentifierOutput {
   ledger: number | null;
   /** True when the command stopped without submitting a transaction. */
   skipped?: boolean;
+  /** True when `--dry-run` was used: inputs were checked, nothing was submitted. */
+  dryRun?: boolean;
   /** Liquidity pool id (create-pool only). */
   poolId?: string;
   /** RWA token contract address (liquidate only). */
@@ -292,6 +294,8 @@ Options:
   --horizon-url <url>    Horizon server URL (optional, overrides default for network)
   --slippage <slippage>  Slippage tolerance as a decimal (default: 0.01 for 1%)
   --json                 Emit one JSON object with the transaction identifiers
+  --dry-run              Validate and build the transaction without signing or
+                         submitting it (no state change)
   --help, -h             Show this help message
 `);
 }
@@ -318,6 +322,8 @@ Options:
   --horizon-url <url>           Horizon server URL (optional, overrides default for network)
   --force                       Skip collateralization check and liquidate unconditionally
   --json                        Emit one JSON object with the transaction identifiers
+  --dry-run                     Run checks without triggering the insurance claim
+                                (no signing, no submission, no state change)
   --help, -h                    Show this help message
 `);
 }
@@ -712,6 +718,7 @@ async function runCreatePool(
   const secret = options['secret'];
   const networkName = options['network'] || 'testnet';
   const slippageStr = options['slippage'] || '0.01';
+  const dryRun = options['dry-run'] === 'true';
 
   if (validators.positiveNumber(amountA) || validators.positiveNumber(amountB)) {
     throw new CliValidationError('Amounts must be positive numbers');
@@ -857,6 +864,23 @@ async function runCreatePool(
 
   txBuilder.setTimeout(30);
   const tx = txBuilder.build();
+
+  if (dryRun) {
+    logInfo(
+      `(dry run) Transaction with ${operationsAdded} operations was built but not signed or submitted.`
+    );
+    return {
+      ok: true,
+      command: 'create-pool',
+      network: networkName,
+      hash: null,
+      ledger: null,
+      skipped: true,
+      dryRun: true,
+      poolId,
+    };
+  }
+
   tx.sign(depositorKeypair);
 
   logInfo(`Submitting transaction with ${operationsAdded} operations to network...`);
@@ -908,6 +932,7 @@ async function runLiquidate(
   const evidenceHash = options['evidence-hash'];
   const networkName = options['network'] || 'testnet';
   const force = options['force'] === 'true';
+  const dryRun = options['dry-run'] === 'true';
 
   if (validators.contractAddress(assetId)) {
     throw new CliValidationError(`Invalid --asset-id: ${validators.contractAddress(assetId)}`);
@@ -962,6 +987,7 @@ async function runLiquidate(
           hash: null,
           ledger: null,
           skipped: true,
+          ...(dryRun ? { dryRun: true } : {}),
           assetId,
           custodyValidator: custodyValidatorId,
         };
@@ -989,6 +1015,21 @@ async function runLiquidate(
     }
   } else {
     logInfo('⚡ --force flag set. Skipping collateralization check...');
+  }
+
+  if (dryRun) {
+    logInfo('\n(dry run) Would trigger insurance claim; no transaction was submitted.');
+    return {
+      ok: true,
+      command: 'liquidate',
+      network: networkName,
+      hash: null,
+      ledger: null,
+      skipped: true,
+      dryRun: true,
+      assetId,
+      custodyValidator: custodyValidatorId,
+    };
   }
 
   // Trigger the insurance claim / liquidation

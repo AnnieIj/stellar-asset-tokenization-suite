@@ -1796,6 +1796,11 @@ impl CustodyValidator {
                 panic_with_error!(&env, CustodyError::ConfigNotFound);
             });
 
+        // Fail closed if no configured oracles are currently active.
+        if Self::count_active_oracles(&env) == 0 {
+            return false;
+        }
+
         let valid_signatures = proof.oracle_signatures.len();
         let total_signatures = proof.oracle_signatures.len();
 

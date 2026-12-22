@@ -30,14 +30,79 @@ pub enum GovernanceError {
 
 /// Minimal threshold-based governance.
 ///
-/// Security model:
-/// - Owners set at initialization
-/// - Any governance action is represented by a `proposal_key` (Symbol)
-/// - Owners create a proposal (or any one can create; approvals still required)
-/// - Approvers call `approve(proposal_id)`
-/// - Once `threshold` unique approvals are collected, the action can be executed
+/// # Security model
+/// - Owners are set once at initialization (`write_governance`).
+/// - Any governance action is represented by a `proposal_key` (`Symbol`) bound
+///   to a `payload_hash` (`BytesN<32>`).
+/// - Only owners can create proposals, approve proposals, cancel pending
+///   proposals, execute `execute_mark`, or update governance parameters.
+/// - Approvers call `approve(proposal_id)` once per proposal.
+/// - Once approval threshold, quorum, and timing requirements are satisfied,
+///   `can_execute` returns `true` and the action can be marked executed via
+///   `execute_mark`.
 /// - A designated security council can veto a proposal (M-of-N vote) before it
-///   executes; vetoed proposals can never execute (Issue #188)
+///   executes; vetoed proposals can never execute (Issue #188).
+///
+/// # Proposal lifecycle
+/// 1. **Created / Pending**: `create_proposal`, `create_proposal_with_model`, or
+///    `create_emergency_proposal` assigns sequential `id = gov_proposal_count + 1`,
+///    records `created_at`, computes `review_until` and `executable_after`, and
+///    initializes `executed = false`, `vetoed = false`, empty `approvals`, and
+///    empty `veto_votes`.
+/// 2. **Review & Voting**: Owners call `approve` (at most once per owner per
+///    proposal; rejected if already executed or already voted). In parallel,
+///    council members may call `veto_proposal` (at most once per member).
+/// 3. **Terminal Non-Executable States** (before execution):
+///    - **Vetoed**: When `veto_votes.len() >= gov_council_threshold`,
+///      `proposal.vetoed` is set to `true` and `proposal_vetoed` is emitted.
+///      A vetoed proposal always fails `can_execute` and panics with
+///      `GovernanceError::ProposalVetoed` in `execute_mark` and `cancel_proposal`.
+///    - **Cancelled**: An owner calls `cancel_proposal` while the proposal is
+///      neither executed, vetoed, nor already cancelled. Sets
+///      `gov_cancelled[proposal_id] = true` and emits `proposal_cancelled`.
+///      A cancelled proposal always fails `can_execute`.
+///    - **Expired (Emergency only)**: If `now > created_at + 172_800` (48 hours),
+///      `can_execute` returns `false`.
+/// 4. **Executable**: `can_execute(env, proposal_id, proposal_key, payload_hash)`
+///    returns `true` only when the proposal exists, is not executed, not vetoed,
+///    not cancelled, matches both `proposal_key` and `payload_hash`, has
+///    `now >= executable_after`, and satisfies the type-specific approval
+///    threshold invariants below.
+/// 5. **Executed**: `execute_mark` sets `proposal.executed = true`. Once
+///    executed, a proposal cannot be approved, vetoed, cancelled, simulated, or
+///    executed again (`GovernanceError::AlreadyExecuted`).
+///
+/// # Approval threshold invariants
+/// - **Normal proposals (`ProposalType::Normal`)**:
+///   - `review_until = created_at + category_review_period`:
+///     - `ProposalCategory::General`: 86,400 s (24 h)
+///     - `ProposalCategory::ParameterChange`: 172,800 s (48 h)
+///     - `ProposalCategory::Emergency`: 3,600 s (1 h)
+///   - `executable_after = review_until + gov_timelock_seconds`.
+///   - Approval count must satisfy `approvals.len() >= gov_threshold`.
+///   - Participation quorum must satisfy
+///     `quorum_bps(env, approvals.len()) >= gov_quorum_config.min_participation_bps`
+///     (default `2000` bps = 20%; integer floor division
+///     `(votes_cast * 10_000) / owners.len()`, returning `0` if `owners` is empty).
+/// - **Emergency proposals (`ProposalType::Emergency`)**:
+///   - `review_until = created_at + gov_emergency_review_seconds` (default 3,600 s / 1 h).
+///   - `executable_after = review_until` (bypasses `gov_timelock_seconds`).
+///   - Must satisfy `quorum_bps(env, approvals.len()) >= 8000` (80% of owners).
+///   - Expires after 48 h: must satisfy `now <= created_at.saturating_add(172_800)`.
+/// - **Security council veto threshold**:
+///   - Configured by `update_council` with invariant
+///     `1 <= veto_threshold <= council.len()`.
+///   - Each unique council member contributes at most one veto vote.
+/// - **Uniqueness & binding invariants**:
+///   - `approve` rejects duplicate votes from the same address (`AlreadyVoted`).
+///   - `veto_proposal` rejects duplicate votes from the same council member (`AlreadyVetoed`).
+///   - `can_execute` binds execution to the exact `proposal_key` and `payload_hash`.
+///
+/// # Caller responsibility
+/// `execute_mark` enforces owner authorization and rejects already-executed or
+/// vetoed proposals, but does **not** re-check `can_execute`, approval thresholds,
+/// timelock expiry, or cancellation. Callers (embedding contracts) **must**
+/// gate state-changing execution on `can_execute` before calling `execute_mark`.
 ///
 /// NOTE: This is intentionally generic and uses a `proposal_payload_hash` to bind params.
 #[contracttype]
@@ -326,6 +391,12 @@ fn proposer_unlocked_stake(env: &Env, token: &Address, proposer: &Address) -> i1
     balance.amount.saturating_sub(balance.locked_amount).max(0)
 }
 
+/// Create a normal proposal with an explicit [`ProposalCategory`] and [`VotingModel`].
+///
+/// Requires `proposer` to be an owner and, when `gov_min_proposal_balance > 0`,
+/// to hold at least that many unlocked tokens of `gov_stake_token`.
+/// Sets `review_until = now + category_review_period` and
+/// `executable_after = review_until + gov_timelock_seconds`.
 pub fn create_proposal_with_model(
     env: Env,
     proposer: Address,
@@ -420,6 +491,11 @@ pub fn create_proposal(
     )
 }
 
+/// Create an emergency proposal (`ProposalType::Emergency`, `ProposalCategory::Emergency`).
+///
+/// Uses `gov_emergency_review_seconds` (default 3,600 s) with no additional
+/// timelock (`executable_after = review_until`). Requires an 80% owner quorum
+/// (`quorum_bps >= 8000`) and expires 48 h (`172_800` s) after `created_at`.
 pub fn create_emergency_proposal(
     env: Env,
     proposer: Address,
@@ -502,6 +578,11 @@ pub fn set_emergency_review_seconds(env: &Env, caller: &Address, seconds: u64) {
         .set(&Symbol::new(env, "gov_emergency_review_seconds"), &seconds);
 }
 
+/// Record a single owner approval for `proposal_id`.
+///
+/// Enforces owner authorization, rejects already-executed proposals
+/// (`AlreadyExecuted`), and guarantees each owner can vote at most once per
+/// proposal (`AlreadyVoted`).
 pub fn approve(env: Env, approver: Address, proposal_id: u64) {
     approver.require_auth();
 
@@ -604,6 +685,17 @@ pub fn proposal_is_vetoed(env: &Env, proposal_id: u64) -> bool {
     proposal.vetoed
 }
 
+/// Return `true` when `proposal_id` satisfies all lifecycle, binding, timing,
+/// and approval threshold invariants required for execution:
+///
+/// 1. Exists, is not executed, not vetoed, and not cancelled.
+/// 2. Matches both `proposal_key` and `payload_hash`.
+/// 3. `env.ledger().timestamp() >= proposal.executable_after`.
+/// 4. Threshold & quorum:
+///    - `ProposalType::Normal`: `approvals.len() >= gov_threshold` and
+///      `quorum_bps >= gov_quorum_config.min_participation_bps` (default 2000 bps).
+///    - `ProposalType::Emergency`: `quorum_bps >= 8000` (80% of owners) and
+///      `now <= created_at.saturating_add(172_800)` (48 h expiry).
 pub fn can_execute(
     env: &Env,
     proposal_id: u64,
@@ -671,6 +763,12 @@ pub fn can_execute(
     }
 }
 
+/// Mark a proposal as executed (`proposal.executed = true`).
+///
+/// Enforces owner authorization and rejects already-executed
+/// (`AlreadyExecuted`) or vetoed (`ProposalVetoed`) proposals. Callers must
+/// verify [`can_execute`] before invoking this function, as it does not
+/// re-check approval thresholds, quorum, timelock expiry, or cancellation.
 pub fn execute_mark(env: Env, executor: Address, proposal_id: u64) {
     executor.require_auth();
     if !is_owner(&env, &executor) {

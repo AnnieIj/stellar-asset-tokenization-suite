@@ -1679,6 +1679,79 @@ impl CustodyValidator {
         dispute_id
     }
 
+    /// Count currently active configured oracles, bounded by `MAX_ITERATIONS`.
+    fn count_active_oracles(env: &Env) -> u32 {
+        let oracles: Map<Address, OracleInfo> = env
+            .storage()
+            .instance()
+            .get(&Symbol::new(env, "oracles"))
+            .unwrap_or(Map::new(env));
+
+        let mut active_count = 0u32;
+        let mut processed = 0u32;
+        for (_, oracle_info) in oracles.iter() {
+            if processed >= MAX_ITERATIONS {
+                break;
+            }
+            processed += 1;
+            if oracle_info.is_active {
+                active_count += 1;
+            }
+        }
+
+        active_count
+    }
+
+    /// Fail-closed oracle availability query for `asset_address`.
+    ///
+    /// Returns `true` only when `asset_address` is registered and the number of
+    /// active configured oracles is at least `required_oracles.max(1)`. Returns
+    /// `false` when the asset is unregistered, no oracles are configured, or
+    /// too few configured oracles are active.
+    pub fn are_required_oracles_available(env: Env, asset_address: Address) -> bool {
+        let registered_assets: Map<Address, AssetRegistration> = env
+            .storage()
+            .instance()
+            .get(&Symbol::new(&env, "registered_assets"))
+            .unwrap_or(Map::new(&env));
+
+        let registration = match registered_assets.get(asset_address) {
+            Some(reg) => reg,
+            None => return false,
+        };
+
+        let required = registration.required_oracles.max(1);
+        Self::count_active_oracles(&env) >= required
+    }
+
+    /// Fail-closed guard that panics with [`CustodyError::OracleOffline`] when
+    /// fewer than `required_oracles.max(1)` configured oracles are active for
+    /// `asset_address`, or [`CustodyError::AssetNotRegistered`] if the asset is
+    /// not registered. Performs no state mutations.
+    pub fn require_oracles_available(env: Env, asset_address: Address) {
+        let registered_assets: Map<Address, AssetRegistration> = env
+            .storage()
+            .instance()
+            .get(&Symbol::new(&env, "registered_assets"))
+            .unwrap_or(Map::new(&env));
+
+        let registration = registered_assets
+            .get(asset_address)
+            .unwrap_or_else(|| panic_with_error!(&env, CustodyError::AssetNotRegistered));
+
+        let required = registration.required_oracles.max(1);
+        if Self::count_active_oracles(&env) < required {
+            panic_with_error!(&env, CustodyError::OracleOffline);
+        }
+    }
+
+    /// Validate a custody proof using a fail-closed oracle policy.
+    ///
+    /// Returns `false` if the asset is unregistered, fewer than
+    /// `required_oracles.max(1)` configured oracles are active, the proof's
+    /// oracle provider is missing/inactive/below `min_oracle_reputation`, the
+    /// proof is stale or expired, insurance or audit requirements fail, or
+    /// multi-oracle signature verification fails.
     pub fn validate_proof(env: Env, proof: CustodyProof) -> bool {
         let config: ValidationConfig = env
             .storage()
@@ -1694,7 +1767,15 @@ impl CustodyValidator {
             .get(&Symbol::new(&env, "registered_assets"))
             .unwrap_or(Map::new(&env));
 
-        if registered_assets.get(proof.asset_address.clone()).is_none() {
+        let registration = match registered_assets.get(proof.asset_address.clone()) {
+            Some(reg) => reg,
+            None => return false,
+        };
+
+        // Fail closed when configured oracles are unavailable or below the
+        // asset's required active oracle count.
+        let required_oracles = registration.required_oracles.max(1);
+        if Self::count_active_oracles(&env) < required_oracles {
             return false;
         }
 
@@ -1750,6 +1831,11 @@ impl CustodyValidator {
             .unwrap_or_else(|| {
                 panic_with_error!(&env, CustodyError::ConfigNotFound);
             });
+
+        // Fail closed if no configured oracles are currently active.
+        if Self::count_active_oracles(&env) == 0 {
+            return false;
+        }
 
         let valid_signatures = proof.oracle_signatures.len();
         let total_signatures = proof.oracle_signatures.len();

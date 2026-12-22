@@ -6,9 +6,9 @@ use soroban_sdk::{
 };
 
 use crate::custody_validator::{
-    Coordinates, CustodyAttestation, CustodyValidator, CustodyValidatorClient,
-    InsuranceIntegration, PerformanceWeights, SatelliteProof, MAX_ITERATIONS,
-    MAX_SATELLITE_IMAGE_AGE,
+    AssetRegistration, Coordinates, CustodyAttestation, CustodyError, CustodyProof,
+    CustodyValidator, CustodyValidatorClient, InsuranceIntegration, PerformanceWeights,
+    SatelliteProof, MAX_ITERATIONS, MAX_SATELLITE_IMAGE_AGE,
 };
 
 // ── helpers ──────────────────────────────────────────────────────────────────
@@ -760,4 +760,151 @@ fn satellite_coordinate_mismatch_rejected() {
     };
     let proof = satellite_proof(&env, &provider, elsewhere, env.ledger().timestamp());
     client.submit_satellite_proof(&custodian, &asset, &proof);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Issue #365: fail-closed policy when configured oracles are unavailable
+// ═══════════════════════════════════════════════════════════════════════════════
+
+fn insert_registered_asset(
+    env: &Env,
+    contract_id: &Address,
+    asset: &Address,
+    required_oracles: u32,
+) {
+    env.as_contract(contract_id, || {
+        let mut assets: Map<Address, AssetRegistration> = env
+            .storage()
+            .instance()
+            .get(&Symbol::new(env, "registered_assets"))
+            .unwrap_or(Map::new(env));
+        assets.set(
+            asset.clone(),
+            AssetRegistration {
+                asset_address: asset.clone(),
+                asset_type: Symbol::new(env, "real_estate"),
+                legal_identifier: Symbol::new(env, "LEGAL_1"),
+                jurisdiction: Symbol::new(env, "US"),
+                custody_requirements: Vec::new(env),
+                verification_frequency: 86400,
+                required_oracles,
+                last_verified: env.ledger().timestamp(),
+                is_active: true,
+            },
+        );
+        env.storage()
+            .instance()
+            .set(&Symbol::new(env, "registered_assets"), &assets);
+    });
+}
+
+fn make_proof(env: &Env, asset: &Address, oracle: &Address) -> CustodyProof {
+    let now = env.ledger().timestamp();
+    CustodyProof {
+        proof_id: 1,
+        asset_address: asset.clone(),
+        asset_type: Symbol::new(env, "real_estate"),
+        custody_provider: oracle.clone(),
+        verification_timestamp: now,
+        expiry_timestamp: now + 86400,
+        asset_value: 1_000_000,
+        asset_location: Symbol::new(env, "Vault"),
+        legal_title: Symbol::new(env, "Deed"),
+        insurance_coverage: 2_000_000,
+        audit_report_hash: BytesN::from_array(env, &[5u8; 32]),
+        oracle_signatures: Vec::from_array(env, [BytesN::from_array(env, &[7u8; 64])]),
+        metadata: Map::new(env),
+        is_valid: true,
+    }
+}
+
+#[test]
+fn oracle_availability_succeeds_when_active_oracles_meet_requirement() {
+    let (env, _admin, oracle, client) = setup();
+    let asset = Address::generate(&env);
+    insert_registered_asset(&env, &client.address, &asset, 1);
+
+    assert!(client.are_required_oracles_available(&asset));
+    client.require_oracles_available(&asset);
+
+    let proof = make_proof(&env, &asset, &oracle);
+    assert!(client.validate_proof(&proof));
+}
+
+#[test]
+fn oracle_availability_fails_closed_when_all_oracles_offline() {
+    let (env, admin, oracle, client) = setup();
+    let asset = Address::generate(&env);
+    insert_registered_asset(&env, &client.address, &asset, 1);
+
+    client.update_oracle_status(&admin, &oracle, &false);
+
+    assert!(!client.are_required_oracles_available(&asset));
+    let proof = make_proof(&env, &asset, &oracle);
+    assert!(!client.validate_proof(&proof));
+
+    let res = client.try_require_oracles_available(&asset);
+    assert_eq!(
+        res,
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            CustodyError::OracleOffline as u32
+        )))
+    );
+}
+
+#[test]
+fn oracle_availability_fails_closed_when_below_required_count() {
+    let (env, _admin, oracle, client) = setup();
+    let asset = Address::generate(&env);
+    insert_registered_asset(&env, &client.address, &asset, 2);
+
+    // Only 1 active oracle configured, but asset requires 2.
+    assert!(!client.are_required_oracles_available(&asset));
+    let proof = make_proof(&env, &asset, &oracle);
+    assert!(!client.validate_proof(&proof));
+
+    let res = client.try_require_oracles_available(&asset);
+    assert_eq!(
+        res,
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            CustodyError::OracleOffline as u32
+        )))
+    );
+}
+
+#[test]
+fn oracle_availability_fails_closed_for_unregistered_asset() {
+    let (env, _admin, oracle, client) = setup();
+    let asset = Address::generate(&env);
+
+    assert!(!client.are_required_oracles_available(&asset));
+    let proof = make_proof(&env, &asset, &oracle);
+    assert!(!client.validate_proof(&proof));
+
+    let res = client.try_require_oracles_available(&asset);
+    assert_eq!(
+        res,
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            CustodyError::AssetNotRegistered as u32
+        )))
+    );
+}
+
+#[test]
+fn oracle_availability_fails_closed_when_no_oracles_configured() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let oracle = Address::generate(&env);
+    let contract_id = env.register_contract(None, CustodyValidator);
+    let client = CustodyValidatorClient::new(&env, &contract_id);
+    client.initialize(&admin, &admin, &Vec::new(&env));
+
+    let asset = Address::generate(&env);
+    // Even when required_oracles == 0, fail closed requires at least 1 active oracle.
+    insert_registered_asset(&env, &contract_id, &asset, 0);
+
+    assert!(!client.are_required_oracles_available(&asset));
+    let proof = make_proof(&env, &asset, &oracle);
+    assert!(!client.validate_proof(&proof));
 }

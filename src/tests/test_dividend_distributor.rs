@@ -1635,3 +1635,52 @@ fn claim_boosted_dividend_returns_correct_net_amount() {
     let claimed = t.distributor.claim_boosted_dividend(&id, &claimer);
     assert_eq!(claimed, 1493);
 }
+
+// ── unclaimed distribution balance (issue #345) ──────────────────────────────
+
+#[test]
+fn unclaimed_distribution_balance_tracks_claims() {
+    let t = setup();
+    let holder_a = Address::generate(&t.env);
+    let holder_b = Address::generate(&t.env);
+    t.token.transfer(&t.admin, &holder_a, &500_000i128);
+    t.token.transfer(&t.admin, &holder_b, &500_000i128);
+
+    let deadline = t.env.ledger().timestamp() + 86400;
+    let id = t.distributor.create_distribution(
+        &t.admin,
+        &t.token.address,
+        &t.currency_symbol,
+        &1_000i128,
+        &deadline,
+        &Map::new(&t.env),
+        &DistributionCategory::Regular,
+    );
+
+    // Before any claim, the entire distribution is unclaimed.
+    assert_eq!(t.distributor.get_unclaimed_distribution_balance(&id), 1_000);
+
+    // After holder_a claims 50% (500 gross = net + fee), 500 remains unclaimed.
+    let claimed_a = t.distributor.claim_dividend(&id, &holder_a);
+    assert!(claimed_a > 0);
+    assert_eq!(t.distributor.get_unclaimed_distribution_balance(&id), 500);
+
+    // After holder_b claims the remaining 50%, 0 remains unclaimed.
+    let claimed_b = t.distributor.claim_dividend(&id, &holder_b);
+    assert!(claimed_b > 0);
+    assert_eq!(t.distributor.get_unclaimed_distribution_balance(&id), 0);
+}
+
+#[test]
+fn unclaimed_distribution_balance_nonexistent_id_returns_error() {
+    let t = setup();
+    let res = t.distributor.try_get_unclaimed_distribution_balance(&999u64);
+    match res {
+        Err(Ok(e)) => assert_eq!(
+            InvokeError::from(e),
+            InvokeError::Contract(DividendError::DistributionNotFound as u32),
+            "expected DistributionNotFound error"
+        ),
+        _ => panic!("expected DistributionNotFound contract error"),
+    }
+}

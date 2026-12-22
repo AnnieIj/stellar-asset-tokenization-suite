@@ -875,7 +875,7 @@ if distribution.is_in_kind {
             .get(&tot_key)
             .unwrap_or(Map::new(&env));
         let prev = totals.get(distribution_id).unwrap_or(0i128);
-        totals.set(distribution_id, prev + net_amount);
+        totals.set(distribution_id, prev + net_amount + fee_amount);
         env.storage().instance().set(&tot_key, &totals);
 
         env.events().publish(
@@ -1058,7 +1058,7 @@ if distribution.is_in_kind {
             .get(&tot_key)
             .unwrap_or(Map::new(&env));
         let prev = totals.get(distribution_id).unwrap_or(0i128);
-        totals.set(distribution_id, prev + net_amount);
+        totals.set(distribution_id, prev + net_amount + fee_amount);
         env.storage().instance().set(&tot_key, &totals);
 
         env.events().publish(
@@ -1214,6 +1214,34 @@ if distribution.is_in_kind {
         distributions
             .get(distribution_id)
             .unwrap_or_else(|| panic_with_error!(&env, DividendError::DistributionNotFound))
+    }
+
+    /// Return the unclaimed balance remaining for `distribution_id`.
+    ///
+    /// Computed as `total_amount.saturating_sub(claimed_total)`, where
+    /// `claimed_total` tracks the cumulative distributed amount (net payout
+    /// plus protocol fee) recorded in `clm_tot`. Panics with
+    /// [`DividendError::DistributionNotFound`] if `distribution_id` does not
+    /// exist. Performs no state changes.
+    pub fn get_unclaimed_distribution_balance(env: Env, distribution_id: u64) -> i128 {
+        let distributions: Map<u64, DividendDistribution> = env
+            .storage()
+            .instance()
+            .get(&Symbol::new(&env, "distributions"))
+            .unwrap_or(Map::new(&env));
+
+        let distribution = distributions
+            .get(distribution_id)
+            .unwrap_or_else(|| panic_with_error!(&env, DividendError::DistributionNotFound));
+
+        let totals: Map<u64, i128> = env
+            .storage()
+            .instance()
+            .get(&Symbol::new(&env, "clm_tot"))
+            .unwrap_or(Map::new(&env));
+
+        let claimed_total = totals.get(distribution_id).unwrap_or(0i128);
+        distribution.total_amount.saturating_sub(claimed_total)
     }
 
     pub fn get_active_distributions(env: Env, token_address: Address) -> Vec<DividendDistribution> {
